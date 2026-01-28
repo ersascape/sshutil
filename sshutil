@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""
+SSH Machine Manager - A simple CLI tool to manage SSH connections
+"""
+
+import json
+import os
+import sys
+import subprocess
+from pathlib import Path
+from typing import Optional, Dict, List
+
+# Configuration file path
+CONFIG_DIR = Path.home() / ".config" / "ssh-manager"
+CONFIG_FILE = CONFIG_DIR / "machines.json"
+
+# Color codes for pretty output
+class Colors:
+    HEADER = '\033[95m'
+    OKBLUE = '\033[94m'
+    OKCYAN = '\033[96m'
+    OKGREEN = '\033[92m'
+    WARNING = '\033[93m'
+    FAIL = '\033[91m'
+    ENDC = '\033[0m'
+    BOLD = '\033[1m'
+    UNDERLINE = '\033[4m'
+
+def ensure_config_exists():
+    """Create config directory and file if they don't exist"""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if not CONFIG_FILE.exists():
+        CONFIG_FILE.write_text(json.dumps({"machines": {}}, indent=2))
+
+def load_machines() -> Dict:
+    """Load machines from config file"""
+    ensure_config_exists()
+    try:
+        return json.loads(CONFIG_FILE.read_text())
+    except json.JSONDecodeError:
+        return {"machines": {}}
+
+def save_machines(data: Dict):
+    """Save machines to config file"""
+    CONFIG_FILE.write_text(json.dumps(data, indent=2))
+
+def check_machine_status(host: str, port: int = 22, timeout: int = 3) -> bool:
+    """Check if machine is reachable via SSH port"""
+    try:
+        result = subprocess.run(
+            ["nc", "-z", "-w", str(timeout), host, str(port)],
+            capture_output=True,
+            timeout=timeout + 1
+        )
+        return result.returncode == 0
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        # Fallback to ping if nc is not available
+        try:
+            result = subprocess.run(
+                ["ping", "-c", "1", "-W", str(timeout), host],
+                capture_output=True,
+                timeout=timeout + 1
+            )
+            return result.returncode == 0
+        except:
+            return False
+
+def print_machine_details(name: str, machine: Dict, show_status: bool = True):
+    """Print formatted machine details"""
+    print(f"\n{Colors.BOLD}{Colors.HEADER}{'='*60}{Colors.ENDC}")
+    print(f"{Colors.BOLD}{Colors.OKCYAN}Machine: {name}{Colors.ENDC}")
+    print(f"{Colors.BOLD}{Colors.HEADER}{'='*60}{Colors.ENDC}")
+
+    print(f"{Colors.OKBLUE}Host:{Colors.ENDC}     {machine.get('host', 'N/A')}")
+    print(f"{Colors.OKBLUE}User:{Colors.ENDC}     {machine.get('user', 'N/A')}")
+    print(f"{Colors.OKBLUE}Port:{Colors.ENDC}     {machine.get('port', 22)}")
+
+    if machine.get('key'):
+        print(f"{Colors.OKBLUE}Key:{Colors.ENDC}      {machine['key']}")
+
+    if machine.get('description'):
+        print(f"{Colors.OKBLUE}Info:{Colors.ENDC}     {machine['description']}")
+
+    if show_status:
+        status = check_machine_status(machine['host'], machine.get('port', 22))
+        status_text = f"{Colors.OKGREEN}●{Colors.ENDC} Online" if status else f"{Colors.FAIL}●{Colors.ENDC} Offline"
+        print(f"{Colors.OKBLUE}Status:{Colors.ENDC}   {status_text}")
+
+    ssh_cmd = f"ssh {machine['user']}@{machine['host']}"
+    if machine.get('port', 22) != 22:
+        ssh_cmd += f" -p {machine['port']}"
+    if machine.get('key'):
+        ssh_cmd += f" -i {machine['key']}"
+
+    print(f"{Colors.OKBLUE}Command:{Colors.ENDC}  {Colors.WARNING}{ssh_cmd}{Colors.ENDC}")
+    print(f"{Colors.BOLD}{Colors.HEADER}{'='*60}{Colors.ENDC}\n")
+
+def cmd_add(args):
+    """Add a new machine"""
+    data = load_machines()
+
+    if args.name in data["machines"]:
+        print(f"{Colors.FAIL}Error: Machine '{args.name}' already exists!{Colors.ENDC}")
+        return 1
+
+    machine = {
+        "host": args.host,
+        "user": args.user,
+        "port": args.port or 22,
+    }
+
+    if args.key:
+        key_path = Path(args.key).expanduser()
+        if not key_path.exists():
+            print(f"{Colors.WARNING}Warning: Key file does not exist: {key_path}{Colors.ENDC}")
+        machine["key"] = str(key_path)
+
+    if args.description:
+        machine["description"] = args.description
+
+    data["machines"][args.name] = machine
+    save_machines(data)
+
+    print(f"{Colors.OKGREEN}✓ Machine '{args.name}' added successfully!{Colors.ENDC}")
+    print_machine_details(args.name, machine, show_status=False)
+    return 0
+
+def cmd_edit(args):
+    """Edit an existing machine"""
+    data = load_machines()
+
+    if args.name not in data["machines"]:
+        print(f"{Colors.FAIL}Error: Machine '{args.name}' not found!{Colors.ENDC}")
+        return 1
+
+    machine = data["machines"][args.name]
+    updated = False
+
+    # Update fields if provided
+    if args.host:
+        machine["host"] = args.host
+        updated = True
+
+    if args.user:
+        machine["user"] = args.user
+        updated = True
+
+    if args.port:
+        machine["port"] = args.port
+        updated = True
+
+    if args.key is not None:
+        if args.key == "":
+            # Empty string means remove key
+            if "key" in machine:
+                del machine["key"]
+                updated = True
+        else:
+            key_path = Path(args.key).expanduser()
+            if not key_path.exists():
+                print(f"{Colors.WARNING}Warning: Key file does not exist: {key_path}{Colors.ENDC}")
+            machine["key"] = str(key_path)
+            updated = True
+
+    if args.description is not None:
+        if args.description == "":
+            # Empty string means remove description
+            if "description" in machine:
+                del machine["description"]
+                updated = True
+        else:
+            machine["description"] = args.description
+            updated = True
+
+    if not updated:
+        print(f"{Colors.WARNING}No changes specified. Use -h to see available options.{Colors.ENDC}")
+        print_machine_details(args.name, machine, show_status=False)
+        return 0
+
+    data["machines"][args.name] = machine
+    save_machines(data)
+
+    print(f"{Colors.OKGREEN}✓ Machine '{args.name}' updated successfully!{Colors.ENDC}")
+    print_machine_details(args.name, machine, show_status=False)
+    return 0
+
+def cmd_remove(args):
+    """Remove a machine"""
+    data = load_machines()
+
+    if args.name not in data["machines"]:
+        print(f"{Colors.FAIL}Error: Machine '{args.name}' not found!{Colors.ENDC}")
+        return 1
+
+    del data["machines"][args.name]
+    save_machines(data)
+
+    print(f"{Colors.OKGREEN}✓ Machine '{args.name}' removed successfully!{Colors.ENDC}")
+    return 0
+
+def cmd_list(args):
+    """List all machines"""
+    data = load_machines()
+    machines = data["machines"]
+
+    if not machines:
+        print(f"{Colors.WARNING}No machines configured yet.{Colors.ENDC}")
+        print(f"Use '{Colors.OKCYAN}sshutil add{Colors.ENDC}' to add a machine.")
+        return 0
+
+    print(f"\n{Colors.BOLD}{Colors.HEADER}SSH Machines ({len(machines)} total){Colors.ENDC}\n")
+
+    # Calculate column widths
+    max_name = max(len(name) for name in machines.keys())
+    max_user = max(len(m.get('user', '')) for m in machines.values())
+    max_host = max(len(m.get('host', '')) for m in machines.values())
+
+    # Print header
+    print(f"{Colors.BOLD}{Colors.OKBLUE}{'NAME':<{max_name}}  {'USER':<{max_user}}  {'HOST':<{max_host}}  {'PORT':<6}  STATUS{Colors.ENDC}")
+    print(f"{Colors.BOLD}{'-'*max_name}  {'-'*max_user}  {'-'*max_host}  {'-'*6}  {'-'*6}{Colors.ENDC}")
+
+    # Print machines
+    for name in sorted(machines.keys()):
+        machine = machines[name]
+        status = check_machine_status(machine['host'], machine.get('port', 22))
+        status_icon = f"{Colors.OKGREEN}●{Colors.ENDC}" if status else f"{Colors.FAIL}●{Colors.ENDC}"
+
+        print(f"{Colors.OKCYAN}{name:<{max_name}}{Colors.ENDC}  "
+              f"{machine.get('user', 'N/A'):<{max_user}}  "
+              f"{machine.get('host', 'N/A'):<{max_host}}  "
+              f"{str(machine.get('port', 22)):<6}  "
+              f"{status_icon}")
+
+    print()
+    return 0
+
+def cmd_show(args):
+    """Show details of a specific machine"""
+    data = load_machines()
+
+    if args.name not in data["machines"]:
+        print(f"{Colors.FAIL}Error: Machine '{args.name}' not found!{Colors.ENDC}")
+        return 1
+
+    print_machine_details(args.name, data["machines"][args.name])
+    return 0
+
+def cmd_status(args):
+    """Show status of all or specific machine"""
+    data = load_machines()
+    machines = data["machines"]
+
+    if args.name:
+        if args.name not in machines:
+            print(f"{Colors.FAIL}Error: Machine '{args.name}' not found!{Colors.ENDC}")
+            return 1
+        machines = {args.name: machines[args.name]}
+
+    if not machines:
+        print(f"{Colors.WARNING}No machines configured.{Colors.ENDC}")
+        return 0
+
+    print(f"\n{Colors.BOLD}{Colors.HEADER}Checking machine status...{Colors.ENDC}\n")
+
+    online = 0
+    for name, machine in machines.items():
+        status = check_machine_status(machine['host'], machine.get('port', 22))
+        status_text = f"{Colors.OKGREEN}ONLINE {Colors.ENDC}" if status else f"{Colors.FAIL}OFFLINE{Colors.ENDC}"
+
+        if status:
+            online += 1
+
+        print(f"{status_text}  {Colors.OKCYAN}{name}{Colors.ENDC} ({machine['user']}@{machine['host']})")
+
+    if len(machines) > 1:
+        print(f"\n{Colors.BOLD}Summary: {online}/{len(machines)} machines online{Colors.ENDC}\n")
+    else:
+        print()
+
+    return 0
+
+def cmd_connect(args):
+    """Connect to a machine via SSH"""
+    data = load_machines()
+
+    if args.name not in data["machines"]:
+        print(f"{Colors.FAIL}Error: Machine '{args.name}' not found!{Colors.ENDC}")
+        return 1
+
+    machine = data["machines"][args.name]
+
+    # Build SSH command
+    ssh_cmd = ["ssh"]
+
+    if machine.get('port', 22) != 22:
+        ssh_cmd.extend(["-p", str(machine['port'])])
+
+    if machine.get('key'):
+        ssh_cmd.extend(["-i", machine['key']])
+
+    ssh_cmd.append(f"{machine['user']}@{machine['host']}")
+
+    # Execute SSH
+    print(f"{Colors.OKCYAN}Connecting to {args.name}...{Colors.ENDC}")
+    try:
+        os.execvp("ssh", ssh_cmd)
+    except Exception as e:
+        print(f"{Colors.FAIL}Error: Failed to connect: {e}{Colors.ENDC}")
+        return 1
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="SSH Machine Manager - Manage your SSH connections easily",
+        formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+
+    subparsers = parser.add_subparsers(dest="command", help="Available commands")
+
+    # Add command
+    add_parser = subparsers.add_parser("add", help="Add a new machine")
+    add_parser.add_argument("name", help="Machine name/alias")
+    add_parser.add_argument("host", help="Hostname or IP address")
+    add_parser.add_argument("user", help="SSH username")
+    add_parser.add_argument("-p", "--port", type=int, help="SSH port (default: 22)")
+    add_parser.add_argument("-k", "--key", help="Path to SSH private key")
+    add_parser.add_argument("-d", "--description", help="Machine description")
+
+    # Edit command
+    edit_parser = subparsers.add_parser("edit", help="Edit an existing machine")
+    edit_parser.add_argument("name", help="Machine name to edit")
+    edit_parser.add_argument("-H", "--host", help="Update hostname or IP address")
+    edit_parser.add_argument("-u", "--user", help="Update SSH username")
+    edit_parser.add_argument("-p", "--port", type=int, help="Update SSH port")
+    edit_parser.add_argument("-k", "--key", help="Update SSH private key (use '' to remove)")
+    edit_parser.add_argument("-d", "--description", help="Update description (use '' to remove)")
+
+    # Remove command
+    remove_parser = subparsers.add_parser("remove", aliases=["rm"], help="Remove a machine")
+    remove_parser.add_argument("name", help="Machine name to remove")
+
+    # List command
+    list_parser = subparsers.add_parser("list", aliases=["ls"], help="List all machines")
+
+    # Show command
+    show_parser = subparsers.add_parser("show", help="Show machine details")
+    show_parser.add_argument("name", help="Machine name")
+
+    # Status command
+    status_parser = subparsers.add_parser("status", help="Check machine status")
+    status_parser.add_argument("name", nargs="?", help="Specific machine (optional)")
+
+    # Connect command
+    connect_parser = subparsers.add_parser("connect", aliases=["ssh"], help="Connect to a machine")
+    connect_parser.add_argument("name", help="Machine name")
+
+    args = parser.parse_args()
+
+    if not args.command:
+        parser.print_help()
+        return 0
+
+    # Route to appropriate command
+    commands = {
+        "add": cmd_add,
+        "edit": cmd_edit,
+        "remove": cmd_remove,
+        "rm": cmd_remove,
+        "list": cmd_list,
+        "ls": cmd_list,
+        "show": cmd_show,
+        "status": cmd_status,
+        "connect": cmd_connect,
+        "ssh": cmd_connect,
+    }
+
+    return commands[args.command](args)
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print(f"\n{Colors.WARNING}Interrupted by user{Colors.ENDC}")
+        sys.exit(130)
